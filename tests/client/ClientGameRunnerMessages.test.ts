@@ -141,6 +141,13 @@ vi.mock("../../src/client/render/gl", () => ({
   showGLGate: vi.fn(),
   trackGLInit: vi.fn(),
 }));
+const debugGui = vi.hoisted(() => {
+  const destroy = vi.fn();
+  return { destroy, create: vi.fn(() => ({ open: vi.fn(), destroy })) };
+});
+vi.mock("../../src/client/render/gl/debug/index", () => ({
+  createDebugGui: debugGui.create,
+}));
 vi.mock("../../src/client/WebGLFrameBuilder", () => ({
   WebGLFrameBuilder: class {
     clearCaches() {}
@@ -160,6 +167,7 @@ vi.mock("../../src/client/view", () => ({
       return {
         isRandomSpawn: () => false,
         isReplay: () => false,
+        isIntentionalSpectator: () => false,
       };
     }
     isCatchingUp() {
@@ -167,6 +175,9 @@ vi.mock("../../src/client/view", () => ({
     }
     inSpawnPhase() {
       return false;
+    }
+    ticks() {
+      return 0;
     }
     myPlayer() {
       return null;
@@ -233,6 +244,8 @@ vi.mock("../../src/client/Transport", async (importOriginal) => {
     }
     joinGame() {}
     leaveGame() {}
+    updateCallback() {}
+    rejoinGame() {}
   }
   return { ...actual, Transport: MockTransport };
 });
@@ -243,10 +256,19 @@ import {
   joinLobby,
   LobbyConfig,
 } from "../../src/client/ClientGameRunner";
+import { createRenderer } from "../../src/client/hud/GameRenderer";
 import type { GameHealthIndicators } from "../../src/client/hud/layers/GameHealthIndicators";
-import { MouseUpEvent } from "../../src/client/InputHandler";
+import {
+  MouseUpEvent,
+  ToggleRenderDebugGuiEvent,
+} from "../../src/client/InputHandler";
+import { deepAssign, MapRenderer } from "../../src/client/render/gl";
 import { loadCachedTerrainMap } from "../../src/client/TerrainMapFileLoader";
 import { SendHashEvent } from "../../src/client/Transport";
+import {
+  GRAPHICS_KEY,
+  USER_SETTINGS_CHANGED_EVENT,
+} from "../../src/client/UserSettings";
 import { reloadForUpdate } from "../../src/client/Utils";
 import { WorkerClient } from "../../src/client/WorkerClient";
 
@@ -304,7 +326,7 @@ function makeStartedRunner(
   const runner = new ClientGameRunner(
     makeLobbyConfig(withStartInfo),
     "c0000001",
-    eventBus,
+    eventBus.scope(),
     renderer as never,
     { initialize: vi.fn(), destroy: vi.fn() } as never,
     transport as never,
@@ -312,7 +334,6 @@ function makeStartedRunner(
     gameView as never,
     soundManager as never,
     userSettings as never,
-    null,
     null,
     null,
     (opts.metrics ?? null) as never,
@@ -568,6 +589,113 @@ describe("joinLobby lobby-phase messages", () => {
     }
   });
 
+  const startGame = () =>
+    captured.lobbyOnMessage!({
+      type: "start",
+      myClientID: "c0000001",
+      turns: [],
+      gameStartInfo: {
+        gameID: "game1234",
+        config: { gameMap: "world", gameMapSize: "medium" },
+        players: [],
+      },
+    });
+
+  it("undoes a setup that fails partway and reports the setup error", async () => {
+    vi.mocked(createRenderer).mockImplementationOnce(() => {
+      throw new Error("renderer failed");
+    });
+    const cleanupSpy = vi.spyOn(WorkerClient.prototype, "cleanup");
+    const disposeSpy = vi
+      .spyOn(MapRenderer.prototype, "dispose")
+      .mockImplementation(() => {
+        throw new Error("dispose failed");
+      });
+    joinLobby(new EventBus(), makeLobbyConfig(false));
+    startGame();
+
+    await vi.waitFor(() =>
+      expect(document.querySelector("#error-modal")).not.toBeNull(),
+    );
+    expect(errorModalText()).toContain("renderer failed");
+    expect(disposeSpy).toHaveBeenCalled();
+    expect(cleanupSpy).toHaveBeenCalled();
+    expect(document.getElementById("game-input-overlay")).toBeNull();
+    expect(document.getElementById("webgl-debug-canvas")).toBeNull();
+    globalThis.dispatchEvent(
+      new Event(`${USER_SETTINGS_CHANGED_EVENT}:${GRAPHICS_KEY}`),
+    );
+    expect(deepAssign).not.toHaveBeenCalled();
+  });
+
+  it("loads the game once when start repeats mid-load", async () => {
+    let finishInit: () => void = () => {};
+    vi.spyOn(WorkerClient.prototype, "initialize").mockImplementation(
+      () => new Promise<void>((r) => (finishInit = r)),
+    );
+    const workersBefore = scenarioMocks.workerArgs.length;
+    const result = joinLobby(new EventBus(), makeLobbyConfig(false));
+    startGame();
+    await vi.waitFor(() =>
+      expect(scenarioMocks.workerArgs).toHaveLength(workersBefore + 1),
+    );
+    startGame();
+    finishInit();
+    await vi.waitFor(() =>
+      expect(document.querySelector("game-health-indicators")).not.toBeNull(),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(scenarioMocks.workerArgs).toHaveLength(workersBefore + 1);
+    expect(document.querySelectorAll("#game-input-overlay")).toHaveLength(1);
+    result.stop(true);
+    expect(document.getElementById("game-input-overlay")).toBeNull();
+  });
+
+  it("retries a failed load on the next start", async () => {
+    vi.mocked(loadCachedTerrainMap).mockRejectedValueOnce(
+      new Error("terrain blip"),
+    );
+    const workersBefore = scenarioMocks.workerArgs.length;
+    const result = joinLobby(new EventBus(), makeLobbyConfig(false));
+    startGame();
+    await vi.waitFor(() =>
+      expect(document.querySelector("#error-modal")).not.toBeNull(),
+    );
+    expect(scenarioMocks.workerArgs).toHaveLength(workersBefore);
+
+    startGame();
+    await vi.waitFor(() =>
+      expect(document.querySelector("game-health-indicators")).not.toBeNull(),
+    );
+    expect(scenarioMocks.workerArgs).toHaveLength(workersBefore + 1);
+    result.stop(true);
+  });
+
+  it("closes the debug panel on stop, and skips one still loading", async () => {
+    const bus = new EventBus();
+    const result = joinLobby(bus, makeLobbyConfig(false));
+    startGame();
+    await vi.waitFor(() =>
+      expect(document.querySelector("game-health-indicators")).not.toBeNull(),
+    );
+
+    bus.emit(new ToggleRenderDebugGuiEvent());
+    await vi.waitFor(() => expect(debugGui.create).toHaveBeenCalledTimes(1));
+    result.stop(true);
+    expect(debugGui.destroy).toHaveBeenCalledTimes(1);
+
+    const second = joinLobby(bus, makeLobbyConfig(false));
+    startGame();
+    await vi.waitFor(() =>
+      expect(document.querySelector("game-health-indicators")).not.toBeNull(),
+    );
+    bus.emit(new ToggleRenderDebugGuiEvent());
+    second.stop(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(debugGui.create).toHaveBeenCalledTimes(1);
+  });
+
   it("skips worker initialization if stopped before terrain load completes", async () => {
     let resolveTerrain: (val: unknown) => void = () => {};
     const terrainPromise = new Promise((res) => {
@@ -622,7 +750,7 @@ describe("joinLobby lobby-phase messages", () => {
     const unstartedRunner = new ClientGameRunner(
       makeLobbyConfig(true),
       "c0000001",
-      new EventBus(),
+      new EventBus().scope(),
       { initialize: vi.fn(), tick: vi.fn(), dispose: vi.fn() } as never,
       { initialize: vi.fn(), destroy: vi.fn() } as never,
       { leaveGame: vi.fn(), isLocal: true } as never,
@@ -633,7 +761,6 @@ describe("joinLobby lobby-phase messages", () => {
       } as never,
       { playBackgroundMusic: vi.fn(), dispose: vi.fn() } as never,
       { goToPlayer: () => false } as never,
-      null,
       null,
       null,
       null,
@@ -1337,7 +1464,7 @@ describe("ClientGameRunner lifecycle idempotency and cleanup", () => {
     const runner = new ClientGameRunner(
       makeLobbyConfig(true),
       "c0000001",
-      eventBus,
+      eventBus.scope(),
       renderer as never,
       { initialize: vi.fn(), destroy: vi.fn() } as never,
       transport as never,
@@ -1388,20 +1515,35 @@ describe("ClientGameRunner lifecycle idempotency and cleanup", () => {
     vi.useFakeTimers();
     const { runner, eventBus, transport, renderer } = makeRunner(false);
     const onSpy = vi.spyOn(eventBus, "on");
-    const offSpy = vi.spyOn(eventBus, "off");
 
     runner.start();
     expect(onSpy.mock.calls.length).toBeGreaterThan(0);
     vi.advanceTimersByTime(10_000);
 
     runner.stop();
-    expect(offSpy).toHaveBeenCalledTimes(onSpy.mock.calls.length);
+    expect([...eventBus["listeners"].values()].flat()).toHaveLength(0);
 
     eventBus.emit(new MouseUpEvent(10, 10));
     expect(
       renderer.transformHandler.screenToWorldCoordinates,
     ).not.toHaveBeenCalled();
 
+    vi.advanceTimersByTime(30_000);
+    expect(transport.reconnect).not.toHaveBeenCalled();
+  });
+
+  it("finishes stop() when leaveGame() throws", () => {
+    vi.useFakeTimers();
+    const { runner, transport, worker } = makeRunner(false);
+    transport.leaveGame.mockImplementation(() => {
+      throw new Error("leave failed");
+    });
+
+    runner.start();
+    expect(() => runner.stop()).toThrow("leave failed");
+
+    expect(document.querySelectorAll("game-health-indicators")).toHaveLength(0);
+    expect(worker.cleanup).toHaveBeenCalled();
     vi.advanceTimersByTime(30_000);
     expect(transport.reconnect).not.toHaveBeenCalled();
   });
